@@ -9,18 +9,21 @@ export default function 多端共册() {
   const [名册, 设名册] = useState([]);
   const [闭账, 设闭账] = useState([]);
   const [共享, 设共享] = useState([]);
+  const [世代券, 设世代券] = useState([]);
   const [报, 设报] = useState(null);
   const [msg, setMsg] = useState("");
 
   const 刷 = async () => {
-    const [m, c, s] = await Promise.all([
+    const [m, c, s, q] = await Promise.all([
       get("/多端/名册"),
       get("/多端/闭台账"),
       get("/多端/共享影子"),
+      get("/多端/世代券?设备键=" + 设备键),
     ]);
     设名册(m);
     设闭账(c);
     设共享(s);
+    设世代券(q);
   };
   useEffect(() => {
     刷().catch((e) => setMsg(String(e)));
@@ -32,7 +35,7 @@ export default function 多端共册() {
       post("/多端/上报", { 设备键, 端点键: 端乙, 载荷: { relay: "on", mode: "edge" } }),
     ]);
     设报({ 甲, 乙 });
-    setMsg("两端点并行上报完成：各落各行，互不覆盖");
+    setMsg(`两端点并行上报完成：各落各行，互不覆盖；世代号 甲=${甲.名册世代} 乙=${乙.名册世代}`);
     刷();
   };
 
@@ -54,12 +57,23 @@ export default function 多端共册() {
     刷();
   };
 
+  const 孤儿端上报 = async () => {
+    // 对一个未登记/无券端点上报，验证整拒且不落影
+    try {
+      await post("/多端/上报", { 设备键, 端点键: "ep-orphan", 载荷: { probe: 1 } });
+      setMsg("意外：孤儿端竟放行");
+    } catch (e) {
+      setMsg("孤儿端上报失败闭（无券整拒，不落影）：" + String(e.message ?? e));
+    }
+    刷();
+  };
+
   return (
     <div>
       <h2 className="题">多端共册 · 端点分立影子</h2>
       <p className="述">
-        网关下挂两端点共用设备键前缀时，按（设备键+端点键）复合主键隔离：端点登记与影子台、指令廊同票；
-        端点键进主键，不靠别名字符串猜端点。
+        网关下挂两端点共用设备键前缀时，按（设备键+端点键）复合主键隔离：端点登记即同事务落世代券；
+        写影/下发先消化券，缺券孤儿端整拒、禁止落影入廊。端点键进主键，不靠别名字符串猜端点。
       </p>
 
       <div className="行">
@@ -68,7 +82,10 @@ export default function 多端共册() {
           onClick={() =>
             post("/演示/多端共册")
               .then((r) => {
-                setMsg(`演练完成：分立影子行数=${r.分立影子行数}，共享影子行数=${r.共享影子对照.共享影子行数}`);
+                setMsg(
+                  `演练完成：分立影子行数=${r.分立影子行数}，共享影子行数=${r.共享影子对照.共享影子行数}，` +
+                    `删券后上报=${r.删券后上报.失败闭且无新影 ? "失败闭且无新影 ✓" : "异常"}`
+                );
                 return 刷();
               })
               .catch((e) => setMsg(String(e)))
@@ -80,6 +97,9 @@ export default function 多端共册() {
           两端点并行上报
         </button>
         <button onClick={并行对照}>共享影子互踩对照</button>
+        <button className="坏钮" onClick={孤儿端上报}>
+          孤儿端上报（无券整拒）
+        </button>
         <button className="坏钮" onClick={失败闭}>
           缺端点下发（失败闭）
         </button>
@@ -99,9 +119,10 @@ export default function 多端共册() {
           <tr>
             <th>设备键</th>
             <th>别名</th>
-            <th>端点列表</th>
+            <th>端点列表（键 · 别名 · 世代 / 券灯）</th>
             <th>端点数</th>
             <th>影子行数</th>
+            <th>孤儿影</th>
             <th>指令数</th>
             <th>valid</th>
           </tr>
@@ -117,14 +138,57 @@ export default function 多端共册() {
                     <span className="端签" key={e.端点键}>
                       {e.端点键}
                       {e.端点别名 ? <em className="淡"> · {e.端点别名}</em> : null}
+                      <em className="淡"> · 世{e.名册世代 ?? "—"}</em>
+                      <em className={e.世代券 === "有效" ? "好" : "坏"}>
+                        {" "}· {e.世代券 === "有效" ? "●" : "✕"}
+                        {e.世代券 === "有效" ? "有效" : e.世代券 === "已撤销" ? "已撤销" : "无券"}
+                      </em>
                     </span>
                   ))}
                 </div>
+                {r.孤儿端?.length ? (
+                  <div className="坏" style={{ fontSize: "0.78rem", marginTop: 4 }}>
+                    孤儿端原因码：{r.孤儿端.map((o) => `${o.端点键}=${o.原因码}`).join("，")}
+                  </div>
+                ) : null}
               </td>
               <td>{r.端点数}</td>
               <td>{r.影子行数}</td>
+              <td className={r.孤儿影行数 ? "坏" : "淡"}>{r.孤儿影行数 ?? 0}</td>
               <td>{r.指令数}</td>
               <td className={r.valid ? "好" : "坏"}>{r.valid ? "valid" : "invalid"}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+
+      <h3 className="小节">端点世代券（唯一正确性真相 · 设备键 / 端点键 / 世代 / 临登记票 / 状态）</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>设备键</th>
+            <th>端点键</th>
+            <th>名册世代</th>
+            <th>临登记票</th>
+            <th>落成时</th>
+            <th>券状态灯</th>
+            <th>valid</th>
+          </tr>
+        </thead>
+        <tbody>
+          {世代券.map((q) => (
+            <tr key={`${q.设备键}/${q.端点键}`}>
+              <td>{q.设备键}</td>
+              <td>
+                <span className="端签">{q.端点键}</span>
+              </td>
+              <td>世 {q.名册世代}</td>
+              <td className="淡">{q.有临登记票 ? q.临登记票 : "（无）"}</td>
+              <td className="淡">{q.落成时}</td>
+              <td className={q.券状态 === "已撤销" ? "坏" : "好"}>
+                {q.券状态 === "有效" ? "● 有效" : "○ 已撤销"}
+              </td>
+              <td className={q.valid ? "好" : "坏"}>{q.valid ? "valid" : "invalid"}</td>
             </tr>
           ))}
         </tbody>

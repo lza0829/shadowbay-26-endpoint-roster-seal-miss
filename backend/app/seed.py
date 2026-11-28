@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS 设备册 (
   更新时 TEXT NOT NULL
 );
 -- 端点表：端点键进主键，禁止只靠别名字符串猜端点
+-- 世代号/券状态灯由 端点世代券表 JOIN 得出，不在本表存副本——禁止券表与名册字段双真相
 CREATE TABLE IF NOT EXISTS 端点表 (
   设备键 TEXT NOT NULL,
   端点键 TEXT NOT NULL,
@@ -55,6 +56,18 @@ CREATE TABLE IF NOT EXISTS 端点表 (
   更新时 TEXT NOT NULL,
   PRIMARY KEY (设备键, 端点键),
   FOREIGN KEY (设备键) REFERENCES 设备册(设备键)
+);
+-- 端点世代券表：登记成功即同事务落券，唯一正确性真相（不用名册世代列做第二真相）
+-- 核证/写影/下发只认本表：缺行=无券，整拒
+CREATE TABLE IF NOT EXISTS 端点世代券表 (
+  设备键 TEXT NOT NULL,
+  端点键 TEXT NOT NULL,
+  名册世代 INTEGER NOT NULL,
+  落成时 TEXT NOT NULL,
+  券状态 TEXT NOT NULL DEFAULT '有效',
+  临登记票 TEXT NOT NULL DEFAULT '',
+  撤销时 TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (设备键, 端点键)
 );
 -- 分立影子：设备键+端点键复合主键，各端点各一行，跨端点并发写各落各行互不覆盖
 CREATE TABLE IF NOT EXISTS 影子台 (
@@ -205,10 +218,34 @@ def _迁移旧库(c: sqlite3.Connection) -> None:
             )
 
 
+def _迁移世代券(c: sqlite3.Connection) -> None:
+    """老库已在端点表/影子台有合法名册行但无世代券：为既有端点补落券（历史迁移，非登记路径）。
+
+    仅对「名册行存在且影子行存在」的既有端点补券，保证老数据不因新闸口全站失效；
+    新登记一律走 /多端/登记端点 同事务落券。迁移分批、单调编号。
+    """
+    from app.modules import 端点名册封印 as 券
+
+    行们 = c.execute(
+        "SELECT e.设备键, e.端点键 FROM 端点表 e "
+        "WHERE NOT EXISTS (SELECT 1 FROM 端点世代券表 q "
+        "WHERE q.设备键=e.设备键 AND q.端点键=e.端点键) "
+        "ORDER BY e.设备键, e.端点键"
+    ).fetchall()
+    for r in 行们:
+        券.登记落券(c, r["设备键"], r["端点键"], "迁移补券")
+
+
 def 初始化库() -> None:
     c = 连接()
     _迁移旧库(c)
+    表已存在 = bool(c.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='端点世代券表'"
+    ).fetchone())
     c.executescript(建表)
+    # 仅首次引入券表的库做历史补券；此后孤儿端（券被抹）必须保持无券、由闸口整拒
+    if not 表已存在:
+        _迁移世代券(c)
     c.execute("DELETE FROM 空桩")
     c.executemany("INSERT INTO 空桩(名, 状态) VALUES (?, ?)", [(s, "空桩") for s in STUBS])
     c.commit()

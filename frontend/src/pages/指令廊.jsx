@@ -15,7 +15,7 @@ export default function 指令廊() {
     try {
       const x = await post("/多端/下发", body);
       setLast(x);
-      setMsg(`已定位端点 ${x.端点键} · ${x.状态}`);
+      setMsg(`已定位端点 ${x.端点键} · ${x.状态} · 名册世代 ${x.名册世代 ?? "—"}`);
     } catch (e) {
       setMsg("失败闭：" + String(e.message ?? e));
     }
@@ -41,7 +41,7 @@ export default function 指令廊() {
         <button onClick={刷}>刷新</button>
         {last && (
           <span className="讯">
-            最近 {last.令号} · {last.状态} · {last.端点键}
+            最近 {last.令号} · {last.状态} · {last.端点键} · 世{last.名册世代 ?? "—"}
           </span>
         )}
       </div>

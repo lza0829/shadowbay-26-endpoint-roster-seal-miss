@@ -5,7 +5,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from app.db import 连接, 预置目录
+from app.db import 连接, 预置目录, 开写事务, 回滚
 from app.seed import 现在, 默认端点
 from app.routers.多端 import api as 多端api
 from app.routers.多端 import (
@@ -20,6 +20,9 @@ from app.routers.多端 import (
     端点批入,
     端令入,
     共享上报入,
+    准入,
+    闸拒绝,
+    落闭账,
 )
 
 api = APIRouter()
@@ -71,6 +74,7 @@ def 空桩列表():
 @api.get("/设备册")
 def 列设备():
     c = 连接()
+    from app.modules import 端点名册封印 as 券
     rows = [行(r) for r in c.execute("SELECT * FROM 设备册 ORDER BY 更新时 DESC").fetchall()]
     for r in rows:
         端们 = [
@@ -80,11 +84,17 @@ def 列设备():
                 (r["设备键"],),
             ).fetchall()
         ]
+        for e in 端们:
+            券行 = 券.查券(c, r["设备键"], e["端点键"])
+            e["名册世代"] = 券行["名册世代"] if 券行 else None
+            e["世代券"] = 券行["券状态"] if 券行 else "无券"
+            e["临登记票"] = 券行["临登记票"] if 券行 else ""
         r["端点"] = 端们
         r["端点数"] = len(端们)
         r["影子行数"] = c.execute(
             "SELECT COUNT(*) n FROM 影子台 WHERE 设备键=?", (r["设备键"],)
         ).fetchone()["n"]
+        r["无券端点数"] = sum(1 for e in 端们 if e["世代券"] == "无券")
     c.close()
     return rows
 
@@ -97,35 +107,45 @@ class 设备入(BaseModel):
 
 @api.post("/设备册")
 def 写设备(body: 设备入):
-    from app.modules import 端点名册封印 as _bf_26
-    _ = _bf_26.未登记端点写影放行(None, "")
+    from app.modules import 端点名册封印 as 券
     c = 连接()
-    ts = 现在()
-    旧 = c.execute("SELECT 1 FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone()
-    if 旧:
-        c.execute(
-            "UPDATE 设备册 SET 别名=?, 凭证指纹=?, 更新时=? WHERE 设备键=?",
-            (body.别名, body.凭证指纹, ts, body.设备键),
-        )
-    else:
-        c.execute(
-            "INSERT INTO 设备册(设备键,别名,在线,凭证指纹,入册时,更新时) VALUES(?,?,'离线',?,?,?)",
-            (body.设备键, body.别名, body.凭证指纹, ts, ts),
-        )
-        
-        c.execute(
-            "INSERT INTO 端点表(设备键,端点键,端点别名,入册时,更新时) VALUES(?,?,'默认端点',?,?) "
-            "ON CONFLICT(设备键,端点键) DO NOTHING",
-            (body.设备键, 默认端点, ts, ts),
-        )
-        c.execute(
-            "INSERT INTO 影子台(设备键,端点键,期望载荷,上报载荷,对齐态,期望版,上报版,更新时) "
-            "VALUES(?,?,'{}','{}','未齐',0,0,?) ON CONFLICT(设备键,端点键) DO NOTHING",
-            (body.设备键, 默认端点, ts),
-        )
-    c.commit()
+    try:
+        开写事务(c)
+        ts = 现在()
+        旧 = c.execute("SELECT 1 FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone()
+        if 旧:
+            # 仅更新设备元数据；绝不因改别名复活被抹的 default 券（抹券后必须可区分）
+            c.execute(
+                "UPDATE 设备册 SET 别名=?, 凭证指纹=?, 更新时=? WHERE 设备键=?",
+                (body.别名, body.凭证指纹, ts, body.设备键),
+            )
+            券行 = 券.查券(c, body.设备键, 默认端点)
+        else:
+            c.execute(
+                "INSERT INTO 设备册(设备键,别名,在线,凭证指纹,入册时,更新时) VALUES(?,?,'离线',?,?,?)",
+                (body.设备键, body.别名, body.凭证指纹, ts, ts),
+            )
+            # 新设备入册即登记 default 端点：端点行、影子行、世代券同事务落成（不得券空）
+            c.execute(
+                "INSERT INTO 端点表(设备键,端点键,端点别名,入册时,更新时) VALUES(?,?,'默认端点',?,?) "
+                "ON CONFLICT(设备键,端点键) DO NOTHING",
+                (body.设备键, 默认端点, ts, ts),
+            )
+            c.execute(
+                "INSERT INTO 影子台(设备键,端点键,期望载荷,上报载荷,对齐态,期望版,上报版,更新时) "
+                "VALUES(?,?,'{}','{}','未齐',0,0,?) ON CONFLICT(设备键,端点键) DO NOTHING",
+                (body.设备键, 默认端点, ts),
+            )
+            券行 = 券.登记落券(c, body.设备键, 默认端点)
+        c.commit()
+    except Exception:
+        回滚(c)
+        c.close()
+        raise
     c.close()
-    return {"ok": True, "设备键": body.设备键}
+    return {"ok": True, "设备键": body.设备键,
+            "默认端点世代": 券行["名册世代"] if 券行 else None,
+            "默认端点券状态": 券行["券状态"] if 券行 else "无券"}
 
 
 @api.get("/影子台")
@@ -145,14 +165,26 @@ class 期望入(BaseModel):
     期望载荷: dict = Field(default_factory=dict)
 
 
+def _影子闸(c, 设备键: str, 端点键: str, 场景: str):
+    """核心写影路径同样先消化世代券：缺券孤儿端禁止落影。"""
+    try:
+        return 准入(c, 设备键, 端点键)
+    except 闸拒绝 as e:
+        回滚(c)
+        c.close()
+        落闭账(设备键, 端点键, 场景, e.原因码, e.说明)
+        raise HTTPException(400, f"世代券校验失败闭（原因码 {e.原因码}）")
+
+
 @api.post("/影子台/期望")
 def 写期望(body: 期望入):
-    from app.modules import 端点名册封印 as _bf_26
-    _ = _bf_26.未登记端点写影放行(None, "")
     c = 连接()
-    if not c.execute("SELECT 1 FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone():
+    try:
+        开写事务(c)
+    except Exception:
         c.close()
-        raise HTTPException(400, "设备不在册")
+        raise HTTPException(409, "写影抢锁交错，失败闭")
+    券单 = _影子闸(c, body.设备键, body.端点键, "影子期望")
     ts = 现在()
     影 = c.execute(
         "SELECT * FROM 影子台 WHERE 设备键=? AND 端点键=?",
@@ -172,7 +204,8 @@ def 写期望(body: 期望入):
     )
     c.commit()
     c.close()
-    return {"ok": True, "对齐态": 对齐, "期望版": 版, "端点键": body.端点键}
+    return {"ok": True, "对齐态": 对齐, "期望版": 版, "端点键": body.端点键,
+            "名册世代": 券单["世代号"]}
 
 
 class 上报入(BaseModel):
@@ -183,12 +216,13 @@ class 上报入(BaseModel):
 
 @api.post("/影子台/上报")
 def 写上报(body: 上报入):
-    from app.modules import 端点名册封印 as _bf_26
-    _ = _bf_26.未登记端点写影放行(None, "")
     c = 连接()
-    if not c.execute("SELECT 1 FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone():
+    try:
+        开写事务(c)
+    except Exception:
         c.close()
-        raise HTTPException(400, "设备不在册")
+        raise HTTPException(409, "写影抢锁交错，失败闭")
+    券单 = _影子闸(c, body.设备键, body.端点键, "影子上报")
     ts = 现在()
     影 = c.execute(
         "SELECT * FROM 影子台 WHERE 设备键=? AND 端点键=?",
@@ -209,7 +243,8 @@ def 写上报(body: 上报入):
     c.execute("UPDATE 设备册 SET 在线='在线', 更新时=? WHERE 设备键=?", (ts, body.设备键))
     c.commit()
     c.close()
-    return {"ok": True, "对齐态": 对齐, "上报版": 版, "端点键": body.端点键}
+    return {"ok": True, "对齐态": 对齐, "上报版": 版, "端点键": body.端点键,
+            "名册世代": 券单["世代号"]}
 
 
 @api.get("/指令廊")
@@ -235,6 +270,15 @@ def 下发指令(body: 指令入):
     if not 设备:
         c.close()
         raise HTTPException(400, "设备不在册")
+    # 下发先消化世代券：无券端点禁止入廊
+    try:
+        券单 = 准入(c, body.设备键, body.端点键)
+    except 闸拒绝 as e:
+        回滚(c)
+        c.close()
+        落闭账(body.设备键, body.端点键, "指令廊下发", e.原因码, e.说明)
+        raise HTTPException(400, f"世代券校验失败闭（原因码 {e.原因码}）")
+    世代号 = 券单["世代号"]
     指纹 = body.凭证指纹 or 设备["凭证指纹"]
     ts = 现在()
     令号 = "CMD-" + uuid.uuid4().hex[:10]
@@ -276,7 +320,8 @@ def 下发指令(body: 指令入):
         )
         c.commit()
         c.close()
-        return {"令号": 令号, "状态": "在途", "说明": "离线积压", "条号": 条号, "端点键": body.端点键}
+        return {"令号": 令号, "状态": "在途", "说明": "离线积压", "条号": 条号,
+                "端点键": body.端点键, "名册世代": 世代号}
 
     c.execute(
         "INSERT INTO 指令廊(令号,设备键,端点键,动作,载荷,状态,凭证指纹,下发时,闭环时,说明) "
@@ -286,7 +331,8 @@ def 下发指令(body: 指令入):
     )
     c.commit()
     c.close()
-    return {"令号": 令号, "状态": "送达", "说明": "在线直达", "端点键": body.端点键}
+    return {"令号": 令号, "状态": "送达", "说明": "在线直达",
+            "端点键": body.端点键, "名册世代": 世代号}
 
 
 @api.get("/补投条")
@@ -407,8 +453,10 @@ def 对影验(设备键: str | None = None):
         最近轮 = c.execute(
             "SELECT * FROM 凭证轮 WHERE 设备键=? ORDER BY 生效时 DESC LIMIT 1", (键,)
         ).fetchone()
+        from app.modules import 端点名册封印 as 券
         for 端键 in 端键们:
             影 = next((r for r in 影们 if r["端点键"] == 端键), None)
+            券行 = 券.查券(c, 键, 端键)
             在途 = c.execute(
                 "SELECT COUNT(*) n FROM 指令廊 WHERE 设备键=? AND 端点键=? AND 状态='在途'",
                 (键, 端键),
@@ -419,6 +467,12 @@ def 对影验(设备键: str | None = None):
             ).fetchone()["n"]
             说明 = []
             ok = True
+            if not 券行:
+                ok = False
+                说明.append(f"无世代券（{券.无券原因码}）")
+            elif 券行["券状态"] == "已撤销":
+                ok = False
+                说明.append(f"世代券已撤销（{券.券撤销原因码}）")
             if not 影 or 影["对齐态"] != "已齐":
                 ok = False
                 说明.append("影子未齐")
@@ -432,7 +486,7 @@ def 对影验(设备键: str | None = None):
                 ok = False
                 说明.append("凭证轮与在册指纹不一致")
             if ok:
-                说明.append("影子已齐 · 指令无在途积压 · 凭证一致")
+                说明.append("影子已齐 · 指令无在途积压 · 凭证一致 · 世代券有效")
             结果.append(
                 {
                     "设备键": 键,
@@ -440,6 +494,9 @@ def 对影验(设备键: str | None = None):
                     "端点键": 端键,
                     "通过": ok,
                     "对齐态": 影["对齐态"] if 影 else "无",
+                    "名册世代": 券行["名册世代"] if 券行 else None,
+                    "世代券": 券行["券状态"] if 券行 else "无券",
+                    "临登记票": 券行["临登记票"] if 券行 else "",
                     "在线": d["在线"],
                     "凭证指纹": d["凭证指纹"],
                     "说明": "；".join(说明),
@@ -522,41 +579,73 @@ def 演示对影闭环():
 
 @api.post("/演示/多端共册")
 def 演示多端共册():
-    """08 多端共册：网关下挂两端点 → 分别上报（分立影子两行已齐）→ 分别下发 →
-    缺端点下发失败闭（原因码）→ 共享影子互踩对照。"""
+    """08 多端共册：网关下挂两端点 → 登记同票落世代券 → 分别上报/下发（回执带世代号）→
+    缺端点失败闭 → 删某端券后再上报必须无新影（可区分）→ 临登记票对照 → 共享影子互踩对照。"""
     网关键 = "gw-bay-08"
     端甲 = "ep-sensor"
     端乙 = "ep-relay"
 
-    
     写设备(设备入(设备键=网关键, 别名="湾口网关八号", 凭证指纹="fp-gw-08"))
-    
-    登记端点(端点入(设备键=网关键, 端点键=端甲, 端点别名="传感端点"))
-    登记端点(端点入(设备键=网关键, 端点键=端乙, 端点别名="继电器端点"))
 
-    
+    # 登记成功须同事务落券；临登记票写进券（核证可回有无），不得另开第二正确性
+    登甲 = 登记端点(端点入(设备键=网关键, 端点键=端甲, 端点别名="传感端点"))
+    登乙 = 登记端点(端点入(设备键=网关键, 端点键=端乙, 端点别名="继电器端点",
+                          临登记票="TKT-" + uuid.uuid4().hex[:8]))
+
     上报甲 = 端点上报(端影入(设备键=网关键, 端点键=端甲, 载荷={"temp": 26.5, "hum": 60}))
     上报乙 = 端点上报(端影入(设备键=网关键, 端点键=端乙, 载荷={"relay": "on", "mode": "edge"}))
 
-    
     令甲 = 端点下发(端令入(设备键=网关键, 端点键=端甲, 动作="读传感", 载荷={}))
     令乙 = 端点下发(端令入(设备键=网关键, 端点键=端乙, 动作="合闸", 载荷={"slot": 2}))
 
-    
     缺端响应 = None
     try:
         端点下发(端令入(设备键=网关键, 动作="无主令"))
     except HTTPException as e:
         缺端响应 = {"状态码": e.status_code, "详情": e.detail}
 
-    
     未登响应 = None
     try:
         端点下发(端令入(设备键=网关键, 端点键="ep-ghost", 动作="幽灵令"))
     except HTTPException as e:
         未登响应 = {"状态码": e.status_code, "详情": e.detail}
 
-    
+    # 对照 A：已登记有券端正常上报（前后影子行数都 +0，仅更新）
+    c = 连接()
+    甲影前 = c.execute(
+        "SELECT COUNT(*) n FROM 影子台 WHERE 设备键=? AND 端点键=?", (网关键, 端甲)
+    ).fetchone()["n"]
+    c.close()
+    上报对照 = 端点上报(端影入(设备键=网关键, 端点键=端甲, 载荷={"temp": 26.5, "hum": 60}))
+    c = 连接()
+    甲影后 = c.execute(
+        "SELECT COUNT(*) n FROM 影子台 WHERE 设备键=? AND 端点键=?", (网关键, 端甲)
+    ).fetchone()["n"]
+    c.close()
+
+    # 对照 B：删某端世代券后再用该端上报 —— 必须失败闭且不出现新影子行
+    # 用「孤儿端」路径：端点表有行、券被直接删除（模拟券缺失）
+    c = 连接()
+    c.execute("DELETE FROM 端点世代券表 WHERE 设备键=? AND 端点键=?", (网关键, 端乙))
+    c.commit()
+    乙影前 = c.execute(
+        "SELECT COUNT(*) n FROM 影子台 WHERE 设备键=? AND 端点键=?", (网关键, 端乙)
+    ).fetchone()["n"]
+    c.close()
+    删券后上报 = None
+    try:
+        端点上报(端影入(设备键=网关键, 端点键=端乙, 载荷={"relay": "off"}))
+        删券后上报 = {"ok": True, "意外": "无券竟放行"}
+    except HTTPException as e:
+        删券后上报 = {"状态码": e.status_code, "详情": e.detail}
+    c = 连接()
+    乙影后 = c.execute(
+        "SELECT COUNT(*) n FROM 影子台 WHERE 设备键=? AND 端点键=?", (网关键, 端乙)
+    ).fetchone()["n"]
+    c.close()
+    登记端点(端点入(设备键=网关键, 端点键=端乙, 端点别名="继电器端点",
+                 临登记票=登乙["临登记票"]))
+
     共甲 = 共享影子上报(共享上报入(设备键=网关键, 端点键=端甲, 载荷={"temp": 26.5}))
     共乙 = 共享影子上报(共享上报入(设备键=网关键, 端点键=端乙, 载荷={"relay": "on"}))
 
@@ -581,6 +670,14 @@ def 演示多端共册():
             (网关键,),
         ).fetchall()
     ]
+    券们 = [
+        行(r)
+        for r in c.execute(
+            "SELECT 设备键,端点键,名册世代,券状态,临登记票 FROM 端点世代券表 "
+            "WHERE 设备键=? ORDER BY 端点键",
+            (网关键,),
+        ).fetchall()
+    ]
     c.close()
 
     册 = 名册单行(网关键)
@@ -588,10 +685,23 @@ def 演示多端共册():
         "ok": True,
         "设备键": 网关键,
         "端点": [端甲, 端乙],
+        "登记回执": [登甲, 登乙],
+        "临登记回执": 登乙,
         "分立上报": [上报甲, 上报乙],
         "分别下发": [令甲, 令乙],
         "缺端点失败闭": 缺端响应,
         "未登记失败闭": 未登响应,
+        "已有券端上报对照": {"上报": 上报对照, "影前行数": 甲影前, "影后行数": 甲影后},
+        "删券后上报": {
+            "端点键": 端乙,
+            "响应": 删券后上报,
+            "影前行数": 乙影前,
+            "影后行数": 乙影后,
+            "是否出现新影子行": 乙影后 > 乙影前,
+            "失败闭且无新影": 乙影后 == 乙影前 and isinstance(删券后上报, dict)
+            and 删券后上报.get("状态码") == 400,
+        },
+        "世代券": 券们,
         "共享影子对照": {"首报": 共甲, "末报": 共乙, "共享影子行数": 共享行数},
         "分立影子行数": 分立行数,
         "令归属": 令归属,
@@ -612,9 +722,26 @@ from app.modules import 端点名册封印 as _bf_mod_26
 
 @api.get("/核证/端点封印")
 def 取核证_26(键: str | None = None):
+    """核证读面：回设备键、端点键、临登记票有无、世代号、券状态、valid。
+
+    正确性只在端点世代券表；本口不读名册世代列，杜绝双真相。
+    """
     conn = 连接()
     try:
-        return _bf_mod_26.查现场(conn, 键)
+        现场 = _bf_mod_26.查现场(conn, 键)
+        # 券状态若已丢（无券），核证必须能分辨：显式列出名册里有端无券的孤儿端
+        孤儿端 = []
+        for r in conn.execute(
+            "SELECT 设备键,端点键 FROM 端点表 ORDER BY 设备键,端点键"
+        ).fetchall():
+            if 键 and 键 not in (r["设备键"], r["端点键"]):
+                continue
+            if _bf_mod_26.查券(conn, r["设备键"], r["端点键"]) is None:
+                孤儿端.append({"设备键": r["设备键"], "端点键": r["端点键"],
+                              "原因码": _bf_mod_26.无券原因码})
+        现场["孤儿端"] = 孤儿端
+        现场["孤儿端数"] = len(孤儿端)
+        return 现场
     finally:
         conn.close()
 
